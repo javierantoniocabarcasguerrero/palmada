@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#f4f1ea">
+<title>Palmada para encontrar mi celular</title>
+<style>
+:root{--bg:#f4f1ea;--ink:#1f2a2e;--muted:#5d6b70;--teal:#0f766e;--alert:#c2410c}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--ink);font-family:Georgia,"Times New Roman",serif;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  padding:24px;text-align:center;gap:20px;-webkit-tap-highlight-color:transparent}
+h1{font-size:clamp(26px,7vw,40px);line-height:1.15;margin:0;max-width:16em}
+p{margin:0;color:var(--muted);font-size:clamp(16px,4.4vw,20px);line-height:1.5;max-width:22em}
+#btn{position:relative;width:min(62vw,260px);aspect-ratio:1;border-radius:50%;
+  border:9px solid var(--teal);background:#fff;color:var(--ink);
+  font:700 clamp(22px,6vw,30px) Georgia,serif;cursor:pointer;margin:8px 0;
+  box-shadow:0 0 0 0 rgba(15,118,110,.35);transition:border-color .2s,background .2s}
+#btn.on{background:var(--teal);color:#fff;animation:pulse 2s infinite}
+#btn.ring{background:var(--alert);border-color:var(--alert);color:#fff;animation:shake .5s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(15,118,110,.45)}70%{box-shadow:0 0 0 28px rgba(15,118,110,0)}100%{box-shadow:0 0 0 0 rgba(15,118,110,0)}}
+@keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-5px) rotate(-2deg)}75%{transform:translateX(5px) rotate(2deg)}}
+#meter{width:min(62vw,260px);height:8px;background:#e3ded2;border-radius:99px;overflow:hidden}
+#meter i{display:block;height:100%;width:0;background:var(--teal);transition:width .06s}
+#status{min-height:3.2em;color:var(--ink);font-size:clamp(16px,4.4vw,19px)}
+#status.err{color:var(--alert)}
+.sens{width:min(80vw,320px);display:flex;flex-direction:column;gap:8px;color:var(--muted)}
+input[type=range]{width:100%;accent-color:#1a73e8;height:28px}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<h1>Palmada para encontrar mi celular</h1>
+<p>Activa la escucha y deja esta pestaña abierta. Cuando choques las palmas dos veces, sonará y vibrará.</p>
+
+<button id="btn" type="button">Activar</button>
+<div id="meter" aria-hidden="true"><i></i></div>
+<div id="status" role="status" aria-live="polite"></div>
+
+<label class="sens">Sensibilidad
+  <input id="sens" type="range" min="0" max="100" value="70">
+</label>
+
+<script>
+(function(){
+  var btn=document.getElementById('btn'),
+      statusEl=document.getElementById('status'),
+      meter=document.querySelector('#meter i'),
+      sensEl=document.getElementById('sens');
+
+  var ctx=null, stream=null, analyser=null, buf=null, timer=null, wake=null;
+  var listening=false, ringing=false;
+  var baseline=0.01, lastClap=0, firstClap=0, ignoreUntil=0;
+  var sirenTimer=null, vibTimer=null, osc=null, gain=null;
+
+  try{ var saved=localStorage.getItem('palmada-sens'); if(saved!==null) sensEl.value=saved; }catch(e){}
+  sensEl.addEventListener('input',function(){ try{localStorage.setItem('palmada-sens',sensEl.value);}catch(e){} });
+
+  function say(t,err){ statusEl.textContent=t; statusEl.className=err?'err':''; }
+
+  // --- Escucha del micrófono -------------------------------------------
+  async function start(){
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+      say('Este navegador no permite usar el micrófono aquí. Abre la página desde una dirección https:// en Chrome.',true);
+      return;
+    }
+    try{
+      stream=await navigator.mediaDevices.getUserMedia({audio:{
+        echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    }catch(e){
+      say('No se pudo usar el micrófono. Permítelo en el candado junto a la dirección y vuelve a intentar.',true);
+      return;
+    }
+    ctx=new (window.AudioContext||window.webkitAudioContext)();
+    if(ctx.state==='suspended') await ctx.resume();
+    var src=ctx.createMediaStreamSource(stream);
+    analyser=ctx.createAnalyser(); analyser.fftSize=1024;
+    buf=new Float32Array(analyser.fftSize);
+    src.connect(analyser);
+    baseline=0.01; lastClap=0; firstClap=0; ignoreUntil=performance.now()+600;
+    listening=true;
+    btn.textContent='Desactivar'; btn.classList.add('on');
+    say('Escuchando… choca las palmas dos veces.');
+    timer=setInterval(tick,20);
+    try{ if(navigator.wakeLock) wake=await navigator.wakeLock.request('screen'); }catch(e){}
+  }
+
+  function stop(){
+    listening=false;
+    clearInterval(timer); timer=null;
+    if(stream){ stream.getTracks().forEach(function(t){t.stop();}); stream=null; }
+    if(ctx){ try{ctx.close();}catch(e){} ctx=null; }
+    if(wake){ try{wake.release();}catch(e){} wake=null; }
+    meter.style.width='0';
+    btn.textContent='Activar'; btn.classList.remove('on');
+    say('');
+  }
+
+  // Detección: pico de volumen brusco respecto al ruido de fondo.
+  function tick(){
+    if(!listening||!analyser) return;
+    analyser.getFloatTimeDomainData(buf);
+    var peak=0,sum=0;
+    for(var i=0;i<buf.length;i++){ var v=Math.abs(buf[i]); if(v>peak)peak=v; sum+=v*v; }
+    var rms=Math.sqrt(sum/buf.length);
+    meter.style.width=Math.min(100,peak*140)+'%';
+
+    var now=performance.now();
+    if(ringing||now<ignoreUntil){ return; }
+
+    var s=sensEl.value/100;                 // 0 = poco sensible, 1 = muy sensible
+    var minPeak=0.55-0.47*s;                // 0.55 … 0.08
+    var jump=6-3.5*s;                       // 6x … 2.5x sobre el ruido de fondo
+    var isClap = peak>minPeak && rms>baseline*jump && (now-lastClap)>110;
+
+    if(isClap){
+      lastClap=now;
+      if(firstClap && now-firstClap>180 && now-firstClap<1100){
+        firstClap=0; triggerAlarm(); return;
+      }
+      firstClap=now;
+      say('Una palmada… otra más.');
+    }else{
+      baseline=baseline*0.98+rms*0.02;      // el fondo se adapta despacio
+      if(firstClap && now-firstClap>1100){ firstClap=0; say('Escuchando… choca las palmas dos veces.'); }
+    }
+  }
+
+  // --- Alarma: sonido + vibración -------------------------------------
+  function triggerAlarm(){
+    ringing=true;
+    btn.classList.remove('on'); btn.classList.add('ring');
+    btn.textContent='Detener';
+    say('¡Aquí estoy! Toca el botón para detener.');
+    try{
+      osc=ctx.createOscillator(); gain=ctx.createGain();
+      osc.type='square'; gain.gain.value=1;
+      osc.connect(gain); gain.connect(ctx.destination); osc.start();
+      var hi=false;
+      sirenTimer=setInterval(function(){ hi=!hi; osc.frequency.value=hi?1040:720; },280);
+      osc.frequency.value=720;
+    }catch(e){}
+    function vib(){ if(navigator.vibrate) navigator.vibrate([400,150,400,150,400]); }
+    vib(); vibTimer=setInterval(vib,1500);
+  }
+
+  function stopAlarm(){
+    ringing=false;
+    clearInterval(sirenTimer); clearInterval(vibTimer);
+    try{ if(osc){osc.stop(); osc.disconnect();} if(gain)gain.disconnect(); }catch(e){}
+    osc=gain=null;
+    if(navigator.vibrate) navigator.vibrate(0);
+    btn.classList.remove('ring'); btn.classList.add('on');
+    btn.textContent='Desactivar';
+    firstClap=0; lastClap=0; ignoreUntil=performance.now()+1500;
+    say('Escuchando… choca las palmas dos veces.');
+  }
+
+  btn.addEventListener('click',function(){
+    if(ringing){ stopAlarm(); return; }
+    if(listening) stop(); else start();
+  });
+
+  document.addEventListener('visibilitychange',async function(){
+    if(document.visibilityState==='visible' && listening && !wake){
+      try{ if(navigator.wakeLock) wake=await navigator.wakeLock.request('screen'); }catch(e){}
+    }
+  });
+})();
+</script>
+</body>
+</html>
