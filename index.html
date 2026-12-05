@@ -18,16 +18,24 @@ p{margin:0;color:var(--muted);font-size:clamp(16px,4.4vw,20px);line-height:1.5;m
   border:9px solid var(--teal);background:#fff;color:var(--ink);
   font:700 clamp(22px,6vw,30px) Georgia,serif;cursor:pointer;margin:8px 0;
   box-shadow:0 0 0 0 rgba(15,118,110,.35);transition:border-color .2s,background .2s}
-#btn.on{background:var(--teal);color:#fff;animation:pulse 2s infinite}
+#btn.on{background:#bbf7d0;border-color:#22c55e;color:#14532d;animation:pulse 2s infinite}
 #btn.ring{background:var(--alert);border-color:var(--alert);color:#fff;animation:shake .5s infinite}
-@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(15,118,110,.45)}70%{box-shadow:0 0 0 28px rgba(15,118,110,0)}100%{box-shadow:0 0 0 0 rgba(15,118,110,0)}}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.5)}70%{box-shadow:0 0 0 28px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
 @keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-5px) rotate(-2deg)}75%{transform:translateX(5px) rotate(2deg)}}
 #meter{width:min(62vw,260px);height:8px;background:#e3ded2;border-radius:99px;overflow:hidden}
-#meter i{display:block;height:100%;width:0;background:var(--teal);transition:width .06s}
+#meter i{display:block;height:100%;width:0;background:#22c55e;transition:width .06s}
 #status{min-height:3.2em;color:var(--ink);font-size:clamp(16px,4.4vw,19px)}
 #status.err{color:var(--alert)}
 .sens{width:min(80vw,320px);display:flex;flex-direction:column;gap:8px;color:var(--muted)}
 input[type=range]{width:100%;accent-color:#1a73e8;height:28px}
+.bg{display:flex;align-items:center;gap:12px;color:var(--ink);font-size:clamp(16px,4.4vw,19px);cursor:pointer;user-select:none}
+.bg input{position:absolute;opacity:0;pointer-events:none}
+.sw{width:50px;height:28px;border-radius:99px;background:#cfc9bb;position:relative;transition:background .2s;flex:none}
+.sw::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:transform .2s;box-shadow:0 1px 3px rgba(0,0,0,.3)}
+.bg input:checked+.sw{background:#22c55e}
+.bg input:checked+.sw::after{transform:translateX(22px)}
+.bg input:focus-visible+.sw{outline:3px solid #1a73e8;outline-offset:2px}
+#bgnote{font-size:14px;max-width:24em;min-height:1.4em}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
@@ -39,6 +47,9 @@ input[type=range]{width:100%;accent-color:#1a73e8;height:28px}
 <div id="meter" aria-hidden="true"><i></i></div>
 <div id="status" role="status" aria-live="polite"></div>
 
+<label class="bg"><input id="bgToggle" type="checkbox"><span class="sw"></span>Seguir en segundo plano</label>
+<p id="bgnote"></p>
+
 <label class="sens">Sensibilidad
   <input id="sens" type="range" min="0" max="100" value="70">
 </label>
@@ -48,11 +59,15 @@ input[type=range]{width:100%;accent-color:#1a73e8;height:28px}
   var btn=document.getElementById('btn'),
       statusEl=document.getElementById('status'),
       meter=document.querySelector('#meter i'),
-      sensEl=document.getElementById('sens');
+      sensEl=document.getElementById('sens'),
+      bgToggle=document.getElementById('bgToggle'),
+      bgNote=document.getElementById('bgnote');
 
   var ctx=null, stream=null, analyser=null, buf=null, timer=null, wake=null;
   var listening=false, ringing=false;
   var baseline=0.01, lastClap=0, firstClap=0, ignoreUntil=0;
+  var keepAudio=null, worker=null, bgOn=false;
+  try{ bgOn=localStorage.getItem('palmada-bg')==='1'; bgToggle.checked=bgOn; }catch(e){}
   var sirenTimer=null, vibTimer=null, osc=null, gain=null;
 
   try{ var saved=localStorage.getItem('palmada-sens'); if(saved!==null) sensEl.value=saved; }catch(e){}
@@ -62,6 +77,10 @@ input[type=range]{width:100%;accent-color:#1a73e8;height:28px}
 
   // --- Escucha del micrófono -------------------------------------------
   async function start(){
+    if(location.protocol==='content:'){
+      say('Chrome bloquea el micrófono porque abriste el archivo desde otra app (content://). Ábrelo desde una dirección https:// o file:///storage/emulated/0/Download/palmada.html',true);
+      return;
+    }
     if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
       say('Este navegador no permite usar el micrófono aquí. Abre la página desde una dirección https:// en Chrome.',true);
       return;
@@ -83,13 +102,14 @@ input[type=range]{width:100%;accent-color:#1a73e8;height:28px}
     listening=true;
     btn.textContent='Desactivar'; btn.classList.add('on');
     say('Escuchando… choca las palmas dos veces.');
-    timer=setInterval(tick,20);
+    startTicker();
+    if(bgOn) startKeepAlive();
     try{ if(navigator.wakeLock) wake=await navigator.wakeLock.request('screen'); }catch(e){}
   }
 
   function stop(){
     listening=false;
-    clearInterval(timer); timer=null;
+    stopTicker(); stopKeepAlive();
     if(stream){ stream.getTracks().forEach(function(t){t.stop();}); stream=null; }
     if(ctx){ try{ctx.close();}catch(e){} ctx=null; }
     if(wake){ try{wake.release();}catch(e){} wake=null; }
@@ -97,6 +117,56 @@ input[type=range]{width:100%;accent-color:#1a73e8;height:28px}
     btn.textContent='Activar'; btn.classList.remove('on');
     say('');
   }
+
+  // Temporizador dentro de un Worker: Chrome lo frena menos que setInterval en segundo plano.
+  function startTicker(){
+    try{
+      var blob=new Blob(['setInterval(function(){postMessage(1)},20)'],{type:'text/javascript'});
+      worker=new Worker(URL.createObjectURL(blob));
+      worker.onmessage=tick;
+    }catch(e){ timer=setInterval(tick,20); }
+  }
+  function stopTicker(){
+    if(worker){ worker.terminate(); worker=null; }
+    if(timer){ clearInterval(timer); timer=null; }
+  }
+
+  // Segundo plano: audio silencioso en bucle + controles de medios, para que Android mantenga viva la pestaña.
+  function silentWav(){
+    var n=8000, b=new ArrayBuffer(44+n*2), v=new DataView(b);
+    function w(o,t){ for(var i=0;i<t.length;i++) v.setUint8(o+i,t.charCodeAt(i)); }
+    w(0,'RIFF'); v.setUint32(4,36+n*2,true); w(8,'WAVEfmt ');
+    v.setUint32(16,16,true); v.setUint16(20,1,true); v.setUint16(22,1,true);
+    v.setUint32(24,8000,true); v.setUint32(28,16000,true); v.setUint16(32,2,true); v.setUint16(34,16,true);
+    w(36,'data'); v.setUint32(40,n*2,true);
+    return URL.createObjectURL(new Blob([b],{type:'audio/wav'}));
+  }
+  function startKeepAlive(){
+    try{
+      keepAudio=new Audio(silentWav()); keepAudio.loop=true; keepAudio.volume=0.01;
+      keepAudio.play().catch(function(){});
+      if('mediaSession' in navigator){
+        navigator.mediaSession.metadata=new MediaMetadata({title:'Escuchando palmadas',artist:'Encontrar mi celular'});
+        navigator.mediaSession.playbackState='playing';
+      }
+    }catch(e){}
+  }
+  function stopKeepAlive(){
+    if(keepAudio){ try{keepAudio.pause();}catch(e){} keepAudio=null; }
+    if('mediaSession' in navigator){ try{navigator.mediaSession.playbackState='none';}catch(e){} }
+  }
+  function bgMessage(){
+    bgNote.textContent = bgOn
+      ? 'Activado: puedes cambiar de app o apagar la pantalla, pero no cierres Chrome. En algunos celulares Android puede detenerse.'
+      : '';
+  }
+  bgToggle.addEventListener('change',function(){
+    bgOn=bgToggle.checked;
+    try{localStorage.setItem('palmada-bg',bgOn?'1':'0');}catch(e){}
+    if(listening){ if(bgOn) startKeepAlive(); else stopKeepAlive(); }
+    bgMessage();
+  });
+  bgMessage();
 
   // Detección: pico de volumen brusco respecto al ruido de fondo.
   function tick(){
