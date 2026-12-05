@@ -59,7 +59,7 @@ public class MainActivity extends Activity {
 
         TextView desc = new TextView(this);
         desc.setText("Actívala una vez y funciona en segundo plano, incluso con la pantalla apagada. "
-                + "Cuando choques las palmas dos veces, sonará y vibrará.");
+                + "Cuando digas «¿Dónde está mi celular?», sonará y vibrará.");
         desc.setTextSize(16);
         desc.setTypeface(Typeface.SERIF);
         desc.setTextColor(0xFF5D6B70);
@@ -85,31 +85,6 @@ public class MainActivity extends Activity {
         status.setTextColor(0xFF1F2A2E);
         status.setGravity(Gravity.CENTER);
         root.addView(status);
-
-        TextView sensLabel = new TextView(this);
-        sensLabel.setText("Sensibilidad");
-        sensLabel.setTextSize(16);
-        sensLabel.setTypeface(Typeface.SERIF);
-        sensLabel.setTextColor(0xFF5D6B70);
-        sensLabel.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        slp.topMargin = dp(24);
-        root.addView(sensLabel, slp);
-
-        final SharedPreferences prefs = getSharedPreferences("palmada", MODE_PRIVATE);
-        SeekBar seek = new SeekBar(this);
-        seek.setMax(100);
-        seek.setProgress(prefs.getInt("sens", 70));
-        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
-                prefs.edit().putInt("sens", p).apply();
-            }
-            @Override public void onStartTrackingTouch(SeekBar sb) { }
-            @Override public void onStopTrackingTouch(SeekBar sb) { }
-        });
-        root.addView(seek, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         btn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -146,6 +121,7 @@ public class MainActivity extends Activity {
     }
 
     private void startListening() {
+        ClapService.error = null;
         startForegroundService(new Intent(this, ClapService.class));
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         if (!pm.isIgnoringBatteryOptimizations(getPackageName())) {
@@ -187,10 +163,12 @@ public class MainActivity extends Activity {
             status.setText("¡Aquí estoy! Toca para detener la alarma.");
         } else if (ClapService.running) {
             style(0xFFBBF7D0, 0xFF22C55E, 0xFF14532D, "Desactivar");
-            status.setText("Escuchando en segundo plano… choca las palmas dos veces.");
+            status.setText("Escuchando en segundo plano… di «¿Dónde está mi celular?»");
         } else {
             style(0xFFFFFFFF, 0xFF0F766E, 0xFF1F2A2E, "Activar");
-            if (status.getText().toString().startsWith("Escuchando")
+            if (ClapService.error != null) {
+                status.setText(ClapService.error);
+            } else if (status.getText().toString().startsWith("Escuchando")
                     || status.getText().toString().startsWith("¡Aquí")) {
                 status.setText("");
             }
