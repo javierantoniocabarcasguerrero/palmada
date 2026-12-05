@@ -10,8 +10,11 @@ android {
         applicationId 'com.palmada.app'
         minSdk 26
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        versionCode 3
+        versionName '3.0'
+        ndk {
+            abiFilters 'armeabi-v7a', 'arm64-v8a'
+        }
     }
 
     compileOptions {
@@ -19,9 +22,44 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
+    sourceSets {
+        main {
+            // Aquí se guarda el modelo de voz en español que se descarga al compilar.
+            assets.srcDirs += layout.buildDirectory.dir('voice-assets').get().asFile
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
         }
     }
+}
+
+dependencies {
+    implementation 'net.java.dev.jna:jna:5.18.1@aar'
+    implementation 'com.alphacephei:vosk-android:0.3.75@aar'
+}
+
+// Descarga el modelo de voz en español (unos 39 MB) durante la compilación.
+tasks.register('fetchVoiceModel') {
+    def outDir = layout.buildDirectory.dir('voice-assets').get().asFile
+    outputs.dir(outDir)
+    doLast {
+        def target = new File(outDir, 'model-es')
+        if (new File(target, 'am').exists()) return
+        outDir.mkdirs()
+        def zipFile = new File(outDir, 'model.zip')
+        new URL('https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip').withInputStream { i ->
+            zipFile.withOutputStream { it << i }
+        }
+        ant.unzip(src: zipFile, dest: outDir)
+        def unpacked = outDir.listFiles().find { it.isDirectory() && it.name.startsWith('vosk-model') }
+        unpacked.renameTo(target)
+        zipFile.delete()
+    }
+}
+
+tasks.matching { it.name.endsWith('Assets') && it.name.startsWith('merge') }.configureEach {
+    dependsOn 'fetchVoiceModel'
 }

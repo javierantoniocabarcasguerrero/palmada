@@ -161,6 +161,9 @@ public class MainActivity extends Activity {
         if (ClapService.ringing) {
             style(0xFFC2410C, 0xFFC2410C, 0xFFFFFFFF, "Detener");
             status.setText("¡Aquí estoy! Toca para detener la alarma.");
+        } else if (ClapService.running && ClapService.preparing) {
+            style(0xFFBBF7D0, 0xFF22C55E, 0xFF14532D, "Desactivar");
+            status.setText("Preparando la voz por primera vez… puede tardar un minuto.");
         } else if (ClapService.running) {
             style(0xFFBBF7D0, 0xFF22C55E, 0xFF14532D, "Desactivar");
             status.setText("Escuchando en segundo plano… di «¿Dónde está mi celular?»");
@@ -169,6 +172,7 @@ public class MainActivity extends Activity {
             if (ClapService.error != null) {
                 status.setText(ClapService.error);
             } else if (status.getText().toString().startsWith("Escuchando")
+                    || status.getText().toString().startsWith("Preparando")
                     || status.getText().toString().startsWith("¡Aquí")) {
                 status.setText("");
             }

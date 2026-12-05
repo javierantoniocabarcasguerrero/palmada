@@ -8,30 +8,39 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.content.res.AssetManager;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
+import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.AudioRecord;
 import android.media.MediaPlayer;
+import android.media.MediaRecorder;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
-import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
-import android.speech.RecognitionListener;
-import android.speech.RecognizerIntent;
-import android.speech.SpeechRecognizer;
 
+import org.json.JSONObject;
+import org.vosk.Model;
+import org.vosk.Recognizer;
+
+import java.io.File;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.text.Normalizer;
-import java.util.ArrayList;
 import java.util.Locale;
 
 /**
- * Escucha en segundo plano con el reconocimiento de voz de Android
+ * Escucha en segundo plano con reconocimiento de voz sin internet (Vosk)
  * y suena solo cuando oye la frase "dónde está mi celular".
  * (La clase conserva el nombre ClapService por compatibilidad con el resto del proyecto.)
  */
@@ -39,6 +48,7 @@ public class ClapService extends Service {
 
     static volatile boolean running = false;
     static volatile boolean ringing = false;
+    static volatile boolean preparing = false;
     static volatile String error = null;
 
     static final String CHANNEL_ID = "palmada_escucha";
@@ -47,17 +57,16 @@ public class ClapService extends Service {
     static final String ACTION_QUIT = "com.palmada.app.QUIT";
     private static final int NOTIF_ID = 1;
     private static final long AUTO_STOP_MS = 3 * 60 * 1000L;
+    private static final String MODEL_DIR = "model-es";
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private SpeechRecognizer recognizer;
-    private Intent recIntent;
+    private volatile boolean alive = false;
+    private volatile long ignoreUntil = 0;
+    private Thread thread;
     private MediaPlayer player;
     private Vibrator vibrator;
     private PowerManager.WakeLock wakeLock;
 
-    private final Runnable restart = new Runnable() {
-        @Override public void run() { startRecognizer(); }
-    };
     private final Runnable autoStop = new Runnable() {
         @Override public void run() { stopAlarm(); }
     };
@@ -100,108 +109,156 @@ public class ClapService extends Service {
                 stopSelf();
                 return START_NOT_STICKY;
             }
-            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                error = "Tu celular no tiene el reconocimiento de voz de Google. Instala o activa la app Google.";
-                stopSelf();
-                return START_NOT_STICKY;
-            }
             running = true;
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "palmada:escucha");
             wakeLock.acquire();
-
-            recIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-            recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-CO");
-            recIntent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-            recIntent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
-            recIntent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
-            recIntent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
-            main.postDelayed(restart, 500);
+            startListening();
         }
         return START_STICKY;
     }
 
-    // ---- Reconocimiento de voz ------------------------------------------
+    // ---- Modelo de voz -----------------------------------------------------
 
-    private void startRecognizer() {
-        if (!running || ringing) return;
-        try {
-            if (recognizer == null) {
-                recognizer = SpeechRecognizer.createSpeechRecognizer(this);
-                recognizer.setRecognitionListener(listener);
+    private void copyAssets(AssetManager am, String path, File dest) throws Exception {
+        String[] list = am.list(path);
+        if (list == null || list.length == 0) {
+            dest.getParentFile().mkdirs();
+            try (InputStream in = am.open(path); OutputStream out = new FileOutputStream(dest)) {
+                byte[] b = new byte[65536];
+                int n;
+                while ((n = in.read(b)) > 0) out.write(b, 0, n);
+            } catch (FileNotFoundException e) {
+                dest.mkdirs(); // era una carpeta vacía
             }
-            recognizer.startListening(recIntent);
-        } catch (Exception e) {
-            destroyRecognizer();
-            main.removeCallbacks(restart);
-            main.postDelayed(restart, 2000);
+        } else {
+            dest.mkdirs();
+            for (String f : list) copyAssets(am, path + "/" + f, new File(dest, f));
         }
     }
 
-    private void destroyRecognizer() {
-        if (recognizer != null) {
-            try { recognizer.cancel(); } catch (Exception ignored) { }
-            try { recognizer.destroy(); } catch (Exception ignored) { }
-            recognizer = null;
+    private Model loadModel() throws Exception {
+        File dir = new File(getFilesDir(), MODEL_DIR);
+        File ok = new File(dir, ".listo");
+        if (!ok.exists()) {
+            preparing = true;
+            copyAssets(getAssets(), MODEL_DIR, dir);
+            new FileOutputStream(ok).close();
         }
+        preparing = false;
+        return new Model(dir.getAbsolutePath());
     }
 
-    private void scheduleRestart(long delayMs) {
-        main.removeCallbacks(restart);
-        main.postDelayed(restart, delayMs);
+    // ---- Escucha -----------------------------------------------------------
+
+    private void startListening() {
+        alive = true;
+        ignoreUntil = SystemClock.elapsedRealtime() + 800;
+        thread = new Thread(new Runnable() {
+            @Override public void run() { listenLoop(); }
+        }, "palmada-escucha");
+        thread.start();
     }
 
-    private final RecognitionListener listener = new RecognitionListener() {
-        @Override public void onReadyForSpeech(Bundle params) { }
-        @Override public void onBeginningOfSpeech() { }
-        @Override public void onRmsChanged(float rmsdB) { }
-        @Override public void onBufferReceived(byte[] buffer) { }
-        @Override public void onEndOfSpeech() { }
-        @Override public void onEvent(int eventType, Bundle params) { }
+    private void failAndStop(final String msg) {
+        error = msg;
+        main.post(new Runnable() { @Override public void run() { stopSelf(); } });
+    }
 
-        @Override
-        public void onError(int code) {
-            if (!running || ringing) return;
-            if (code == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                error = "Falta el permiso del micrófono.";
-                stopSelf();
+    private void listenLoop() {
+        final int rate = 16000;
+        final int frame = 1600; // 100 ms
+        Model model = null;
+        Recognizer rec = null;
+        AudioRecord mic = null;
+        try {
+            try {
+                model = loadModel();
+                rec = new Recognizer(model, 16000.0f);
+            } catch (Exception e) {
+                preparing = false;
+                failAndStop("No se pudo preparar la voz en español: " + e.getMessage());
                 return;
             }
-            if (code == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
-                destroyRecognizer();
-                scheduleRestart(1200);
-            } else {
-                scheduleRestart(350);
+
+            int min = AudioRecord.getMinBufferSize(rate,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            mic = new AudioRecord(MediaRecorder.AudioSource.MIC, rate,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                    Math.max(min, frame * 8));
+            if (mic.getState() != AudioRecord.STATE_INITIALIZED) {
+                failAndStop("No se pudo abrir el micrófono.");
+                return;
             }
-        }
+            mic.startRecording();
 
-        @Override
-        public void onResults(Bundle results) {
-            if (!running || ringing) return;
-            if (!handle(results)) scheduleRestart(300);
-        }
+            short[] buf = new short[frame];
+            double baseline = 0.01;
+            long activeUntil = 0;
+            boolean fed = false;
 
-        @Override
-        public void onPartialResults(Bundle partial) {
-            if (!running || ringing) return;
-            handle(partial);
-        }
-    };
+            while (alive) {
+                int r = mic.read(buf, 0, frame);
+                if (r <= 0) {
+                    SystemClock.sleep(20);
+                    continue;
+                }
+                long now = SystemClock.elapsedRealtime();
+                if (ringing || now < ignoreUntil) {
+                    if (fed) { rec.reset(); fed = false; }
+                    continue;
+                }
 
-    /** Devuelve true si encontró la frase y disparó la alarma. */
-    private boolean handle(Bundle b) {
-        if (b == null) return false;
-        ArrayList<String> list = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-        if (list == null) return false;
-        for (String t : list) {
-            if (matches(t)) {
-                trigger();
-                return true;
+                double sum = 0;
+                for (int i = 0; i < r; i++) {
+                    double v = buf[i] / 32768.0;
+                    sum += v * v;
+                }
+                double rms = Math.sqrt(sum / r);
+
+                // Solo procesa voz cuando hay sonido por encima del ruido de fondo (ahorra batería).
+                if (rms > Math.max(0.006, baseline * 2.5)) {
+                    activeUntil = now + 2500;
+                } else if (now > activeUntil) {
+                    baseline = baseline * 0.98 + rms * 0.02;
+                }
+
+                if (now < activeUntil) {
+                    fed = true;
+                    String text;
+                    if (rec.acceptWaveForm(buf, r)) {
+                        text = new JSONObject(rec.getResult()).optString("text", "");
+                    } else {
+                        text = new JSONObject(rec.getPartialResult()).optString("partial", "");
+                    }
+                    if (matches(text)) {
+                        rec.reset();
+                        fed = false;
+                        ringing = true;
+                        main.post(new Runnable() { @Override public void run() { startAlarm(); } });
+                    }
+                } else if (fed) {
+                    String text = new JSONObject(rec.getFinalResult()).optString("text", "");
+                    rec.reset();
+                    fed = false;
+                    if (matches(text)) {
+                        ringing = true;
+                        main.post(new Runnable() { @Override public void run() { startAlarm(); } });
+                    }
+                }
             }
+        } catch (SecurityException e) {
+            failAndStop("Falta el permiso del micrófono.");
+        } catch (Exception e) {
+            failAndStop("Error al escuchar: " + e.getMessage());
+        } finally {
+            if (mic != null) {
+                try { mic.stop(); } catch (Exception ignored) { }
+                mic.release();
+            }
+            if (rec != null) rec.close();
+            if (model != null) model.close();
         }
-        return false;
     }
 
     private static String normalize(String s) {
@@ -211,19 +268,14 @@ public class ClapService extends Service {
     }
 
     private static boolean matches(String text) {
+        if (text == null || text.isEmpty()) return false;
         String n = normalize(text);
-        return n.contains(" donde ") && (n.contains(" celular ") || n.contains(" telefono "));
+        return n.contains(" donde ")
+                && (n.contains(" celular ") || n.contains(" telefono ")
+                    || n.contains(" movil ") || n.contains(" cel ") || n.contains(" celu "));
     }
 
-    private void trigger() {
-        if (ringing) return;
-        ringing = true;
-        main.removeCallbacks(restart);
-        destroyRecognizer();
-        startAlarm();
-    }
-
-    // ---- Notificación ----------------------------------------------------
+    // ---- Notificación ------------------------------------------------------
 
     private Notification buildNotification(boolean ring) {
         int flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
@@ -257,7 +309,7 @@ public class ClapService extends Service {
         return b.build();
     }
 
-    // ---- Alarma ----------------------------------------------------------
+    // ---- Alarma ------------------------------------------------------------
 
     private void startAlarm() {
         try {
@@ -304,19 +356,19 @@ public class ClapService extends Service {
             vibrator.cancel();
             vibrator = null;
         }
+        ignoreUntil = SystemClock.elapsedRealtime() + 2000;
         ringing = false;
         if (running) {
             ((NotificationManager) getSystemService(NOTIFICATION_SERVICE))
                     .notify(NOTIF_ID, buildNotification(false));
-            scheduleRestart(1500);
         }
     }
 
     @Override
     public void onDestroy() {
         running = false;
-        main.removeCallbacks(restart);
-        destroyRecognizer();
+        alive = false;
+        preparing = false;
         stopAlarm();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         super.onDestroy();
