@@ -57,6 +57,7 @@ public class ClapService extends Service {
     static final String ACTION_STOP_ALARM = "com.palmada.app.STOP_ALARM";
     static final String ACTION_QUIT = "com.palmada.app.QUIT";
     private static final int NOTIF_ID = 1;
+    private static final int NOTIF_ID_ALARM = 2;
     private static final long AUTO_STOP_MS = 3 * 60 * 1000L;
     private static final String MODEL_DIR = "model-es";
 
@@ -67,6 +68,7 @@ public class ClapService extends Service {
     private MediaPlayer player;
     private Vibrator vibrator;
     private PowerManager.WakeLock wakeLock;
+    private PowerManager.WakeLock screenLock;
 
     private final Runnable autoStop = new Runnable() {
         @Override public void run() { stopAlarm(); }
@@ -286,6 +288,11 @@ public class ClapService extends Service {
         if (ring) {
             PendingIntent stop = PendingIntent.getService(this, 1,
                     new Intent(this, ClapService.class).setAction(ACTION_STOP_ALARM), flags);
+            PendingIntent full = PendingIntent.getActivity(this, 3,
+                    new Intent(this, MainActivity.class)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    flags);
+            b.setFullScreenIntent(full, true);
             b.setContentTitle("¡Aquí estoy! Toca para detener")
              .setContentText("Toca esta notificación para apagar el sonido")
              .setContentIntent(stop)
@@ -340,8 +347,17 @@ public class ClapService extends Service {
         } catch (Exception e) {
             // sin vibración
         }
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            screenLock = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                    | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                    "palmada:pantalla");
+            screenLock.acquire(20000);
+        } catch (Exception e) {
+            // si no se puede encender la pantalla, sigue sonando
+        }
         ((NotificationManager) getSystemService(NOTIFICATION_SERVICE))
-                .notify(NOTIF_ID, buildNotification(true));
+                .notify(NOTIF_ID_ALARM, buildNotification(true));
         main.removeCallbacks(autoStop);
         main.postDelayed(autoStop, AUTO_STOP_MS);
     }
@@ -378,10 +394,11 @@ public class ClapService extends Service {
         }
         ignoreUntil = SystemClock.elapsedRealtime() + 2000;
         ringing = false;
-        if (running) {
-            ((NotificationManager) getSystemService(NOTIFICATION_SERVICE))
-                    .notify(NOTIF_ID, buildNotification(false));
+        if (screenLock != null) {
+            try { if (screenLock.isHeld()) screenLock.release(); } catch (Exception ignored) { }
+            screenLock = null;
         }
+        ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(NOTIF_ID_ALARM);
     }
 
     @Override

@@ -300,9 +300,11 @@ public class MainActivity extends Activity {
 
     private void refresh() {
         if (ClapService.ringing) {
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             style(0xFFC2410C, 0xFFC2410C, 0xFFFFFFFF, "Detener");
             status.setText("¡Aquí estoy! Toca para detener la alarma.");
         } else if (ClapService.running && ClapService.preparing) {
+            getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             style(0xFFBBF7D0, 0xFF22C55E, 0xFF14532D, "Desactivar");
             status.setText("Preparando la voz por primera vez… puede tardar un minuto.");
         } else if (ClapService.running) {
