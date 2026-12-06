@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.content.res.AssetManager;
 import android.graphics.drawable.Icon;
@@ -314,21 +315,21 @@ public class ClapService extends Service {
     private void startAlarm() {
         try {
             AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-            am.setStreamVolume(AudioManager.STREAM_ALARM,
-                    am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0);
+            SharedPreferences prefs = getSharedPreferences("palmada", MODE_PRIVATE);
+            int max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM);
+            int pct = Math.max(10, prefs.getInt("vol", 100));
+            am.setStreamVolume(AudioManager.STREAM_ALARM, Math.max(1, Math.round(max * pct / 100f)), 0);
 
-            Uri uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
-            if (uri == null) uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-
-            player = new MediaPlayer();
-            player.setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build());
-            player.setDataSource(this, uri);
-            player.setLooping(true);
-            player.prepare();
-            player.start();
+            Uri fallback = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+            if (fallback == null) fallback = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+            String chosen = prefs.getString("tone", "");
+            player = null;
+            if (!chosen.isEmpty()) {
+                player = tryPlay(Uri.parse(chosen));
+            }
+            if (player == null) {
+                player = tryPlay(fallback);
+            }
         } catch (Exception e) {
             // Si falla el sonido, al menos vibra.
         }
@@ -343,6 +344,25 @@ public class ClapService extends Service {
                 .notify(NOTIF_ID, buildNotification(true));
         main.removeCallbacks(autoStop);
         main.postDelayed(autoStop, AUTO_STOP_MS);
+    }
+
+    /** Intenta reproducir el tono en bucle; devuelve null si no se pudo. */
+    private MediaPlayer tryPlay(Uri uri) {
+        MediaPlayer mp = new MediaPlayer();
+        try {
+            mp.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build());
+            mp.setDataSource(this, uri);
+            mp.setLooping(true);
+            mp.prepare();
+            mp.start();
+            return mp;
+        } catch (Exception e) {
+            mp.release();
+            return null;
+        }
     }
 
     private void stopAlarm() {

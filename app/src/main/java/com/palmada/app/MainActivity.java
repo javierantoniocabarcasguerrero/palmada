@@ -7,6 +7,11 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
+import android.media.MediaPlayer;
+import android.media.Ringtone;
+import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -18,12 +23,20 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 
 public class MainActivity extends Activity {
 
     private Button btn;
+    private SharedPreferences prefs;
+    private Button toneBtn, testBtn;
+    private TextView volLabel;
+    private MediaPlayer testPlayer;
+    private final Runnable stopTestRunnable = new Runnable() {
+        @Override public void run() { stopTest(); }
+    };
     private TextView status;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refresher = new Runnable() {
@@ -86,6 +99,58 @@ public class MainActivity extends Activity {
         status.setGravity(Gravity.CENTER);
         root.addView(status);
 
+        prefs = getSharedPreferences("palmada", MODE_PRIVATE);
+
+        toneBtn = new Button(this);
+        toneBtn.setAllCaps(false);
+        toneBtn.setTextSize(15);
+        toneBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { pickTone(); }
+        });
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = dp(20);
+        root.addView(toneBtn, tlp);
+        updateToneLabel();
+
+        volLabel = new TextView(this);
+        volLabel.setTextSize(15);
+        volLabel.setTypeface(Typeface.SERIF);
+        volLabel.setTextColor(0xFF5D6B70);
+        volLabel.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        vlp.topMargin = dp(12);
+        root.addView(volLabel, vlp);
+
+        SeekBar vol = new SeekBar(this);
+        vol.setMax(100);
+        vol.setProgress(prefs.getInt("vol", 100));
+        volLabel.setText("Volumen de la alarma: " + Math.max(10, vol.getProgress()) + "%");
+        vol.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                int v = Math.max(10, p);
+                prefs.edit().putInt("vol", v).apply();
+                volLabel.setText("Volumen de la alarma: " + v + "%");
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) { }
+            @Override public void onStopTrackingTouch(SeekBar sb) { }
+        });
+        root.addView(vol, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        testBtn = new Button(this);
+        testBtn.setAllCaps(false);
+        testBtn.setTextSize(15);
+        testBtn.setText("Probar el sonido");
+        testBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleTest(); }
+        });
+        LinearLayout.LayoutParams xlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        xlp.topMargin = dp(8);
+        root.addView(testBtn, xlp);
+
         btn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (ClapService.ringing) {
@@ -102,8 +167,84 @@ public class MainActivity extends Activity {
             }
         });
 
-        setContentView(root);
+        ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        sv.setBackgroundColor(0xFFF4F1EA);
+        sv.addView(root, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.MATCH_PARENT));
+        setContentView(sv);
         refresh();
+    }
+
+    private Uri currentTone() {
+        String s = prefs.getString("tone", "");
+        return s.isEmpty() ? RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM) : Uri.parse(s);
+    }
+
+    private void updateToneLabel() {
+        String name = "el del celular";
+        try {
+            String s = prefs.getString("tone", "");
+            if (!s.isEmpty()) {
+                Ringtone r = RingtoneManager.getRingtone(this, Uri.parse(s));
+                if (r != null) name = r.getTitle(this);
+            }
+        } catch (Exception ignored) { }
+        toneBtn.setText("Tono de la alarma: " + name);
+    }
+
+    private void pickTone() {
+        Intent i = new Intent(RingtoneManager.ACTION_RINGTONE_PICKER);
+        i.putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALARM);
+        i.putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Tono de la alarma");
+        i.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true);
+        i.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false);
+        i.putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, currentTone());
+        startActivityForResult(i, 2);
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req == 2 && res == RESULT_OK && data != null) {
+            Uri u = data.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI);
+            prefs.edit().putString("tone", u == null ? "" : u.toString()).apply();
+            updateToneLabel();
+        }
+    }
+
+    private void toggleTest() {
+        if (testPlayer != null) { stopTest(); return; }
+        try {
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            int max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM);
+            am.setStreamVolume(AudioManager.STREAM_ALARM,
+                    Math.max(1, Math.round(max * prefs.getInt("vol", 100) / 100f)), 0);
+            testPlayer = new MediaPlayer();
+            testPlayer.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build());
+            testPlayer.setDataSource(this, currentTone());
+            testPlayer.setLooping(true);
+            testPlayer.prepare();
+            testPlayer.start();
+            testBtn.setText("Detener la prueba");
+            handler.postDelayed(stopTestRunnable, 5000);
+        } catch (Exception e) {
+            stopTest();
+            status.setText("No se pudo reproducir ese tono. Elige otro.");
+        }
+    }
+
+    private void stopTest() {
+        handler.removeCallbacks(stopTestRunnable);
+        if (testPlayer != null) {
+            try { testPlayer.stop(); } catch (Exception ignored) { }
+            testPlayer.release();
+            testPlayer = null;
+        }
+        if (testBtn != null) testBtn.setText("Probar el sonido");
     }
 
     private void tryStart() {
@@ -188,6 +329,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         handler.removeCallbacks(refresher);
+        stopTest();
         super.onPause();
     }
 }
